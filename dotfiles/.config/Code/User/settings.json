@@ -166,6 +166,11 @@
     "files.autoSave": "afterDelay",
     "files.insertFinalNewline": true,
     "files.trimFinalNewlines": true,
+    "files.watcherExclude": {
+    "**/.git/objects/**": true,
+    "**/.git/subtree-cache/**": true,
+    "**/node_modules/*/**": true
+    },
     "git.autofetch": true,
     "git.confirmSync": false,
     "githubPullRequests.defaultMergeMethod": "squash",
@@ -202,7 +207,6 @@
         "http://raw.githubusercontent.com/SchemaStore/schemastore/master/src/schemas/json/dependabot-2.0.json": [
             "dependabot.yml"
         ],
-        "file:///home/allison.thackston/.vscode-server/extensions/atlassian.atlascode-4.0.11/resources/schemas/pipelines-schema.json": "bitbucket-pipelines.yml",
         "file:///home/vscode/.vscode-server/extensions/docsmsft.docs-yaml-1.0.6/dist/toc.schema.json": "/toc\\.yml/i"
     },
     "settingsSync.ignoredExtensions": [
@@ -212,11 +216,11 @@
     "terminal.integrated.suggest.enabled": false,
     "terminal.integrated.initialHint": false,
     "yaml.customTags": [
-      "tag:yaml.org,2002:python/name:materialx.emoji.twemoji",
-      "tag:yaml.org,2002:python/name:materialx.emoji.to_svg",
-      "tag:yaml.org,2002:python/name:pymdownx.emoji.gemoji",
-      "tag:yaml.org,2002:python/name:pymdownx.emoji.to_png",
-      "tag:yaml.org,2002:python/name:pymdownx.superfences.fence_code_format"
+        "tag:yaml.org,2002:python/name:materialx.emoji.twemoji",
+        "tag:yaml.org,2002:python/name:materialx.emoji.to_svg",
+        "tag:yaml.org,2002:python/name:pymdownx.emoji.gemoji",
+        "tag:yaml.org,2002:python/name:pymdownx.emoji.to_png",
+        "tag:yaml.org,2002:python/name:pymdownx.superfences.fence_code_format"
     ],
     "json.schemaDownload.trustedDomains": {
         "https://developer.microsoft.com/json-schemas/": true,
