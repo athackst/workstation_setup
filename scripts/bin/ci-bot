@@ -22,15 +22,22 @@
 #
 # ### Setup
 #
-# From a repository checkout, apply the CI template, set a repository secret,
+# From a repository checkout, apply the CI template, configure a GitHub secret,
 # and register the repository:
 #
 # ```sh
 # ci-bot setup --repo OWNER/REPO --token-name TOKEN_NAME
 # ```
 #
-# Interactive setup lets you select or save a token. To apply the template
-# without setting a secret, use `--skip-secret`.
+# Interactive setup asks for repository or organization scope, then offers
+# matching saved configurations or a new configuration. The organization is
+# inferred from the repository owner. Reusing an organization secret adds the
+# repository to its access list and keeps the existing repositories.
+# For a new configuration, select a saved token or add one.
+# Without prompts, setup reuses the repository's saved association or defaults
+# to a repository secret. To skip secret configuration, use `--skip-secret`.
+# When switching to organization scope, remove any repository secret with the
+# same name in GitHub; repository secrets take precedence.
 #
 # ### Update
 #
@@ -201,6 +208,7 @@ class SetupOptions:
     source: str
     template_ref: str
     secret_name: str
+    secret_scope: str
     token_file: str | None
     skip_secret: bool
     copier_interactive: bool
@@ -579,6 +587,7 @@ class Registry:
         last_token_refresh_at: str | None = None,
         *,
         replace_repos: bool = False,
+        visibility: str = "selected",
     ) -> None:
         if replace_repos:
             for repo, data in self.org_repos(org).items():
@@ -592,6 +601,7 @@ class Registry:
             repos=repos,
             last_token_refresh_at=last_token_refresh_at,
             replace_repos=replace_repos,
+            visibility=visibility,
         )
         registered_repos = self.data["org_secrets"][self.org_secret_key(org, secret_name)]["repos"]
         for repo_name in registered_repos:
@@ -988,6 +998,34 @@ class Commands:
             return f"org:{org}/{secret_name}"
         return f"repo:{secret_name}"
 
+    def select_setup_secret(self, repo: str, secret_name: str | None) -> tuple[str, dict[str, Any]]:
+        existing = self.services.registry.repo(repo)
+        secret_scope = existing.secret_scope if existing else "repo"
+        saved = existing.to_patch() if existing else {}
+        secret_scope = ("repo", "org")[Prompts.choice(
+            "Secret scope", ["Repository", "Organization"], 2 if secret_scope == "org" else 1,
+        )]
+        if secret_scope == "org":
+            org = split_repo(repo)[0]
+            echo(f"Organization: {org}")
+            configurations = [
+                (key, data) for key, data in sorted(self.services.registry.data["org_secrets"].items())
+                if key.split("/", 1)[0] == org
+            ]
+        else:
+            configurations = [(repo, saved)] if saved.get("secret_scope", "repo") == "repo" and saved.get("token_file") else []
+        if secret_name:
+            configurations = [(label, data) for label, data in configurations if data.get("secret_name", DEFAULT_SECRET_NAME) == secret_name]
+        if configurations:
+            labels = [
+                f"Reuse {label} (secret: {data.get('secret_name', DEFAULT_SECRET_NAME)}, token: {token_name_from_file(data.get('token_file')) or 'missing'})"
+                for label, data in configurations
+            ]
+            selected = Prompts.choice("Configuration", [*labels, "Create new configuration"], 1)
+            if selected < len(configurations):
+                return secret_scope, configurations[selected][1]
+        return secret_scope, {}
+
     def resolve_setup_options(self, args: argparse.Namespace) -> SetupOptions:
         walkthrough = sys.stdin.isatty()
         detected_repo = args.repo or (self.services.github.maybe_detect_repo() if walkthrough else self.services.github.detect_repo())
@@ -1004,17 +1042,22 @@ class Commands:
         if not skip_secret and walkthrough:
             skip_secret = not Prompts.confirm("Set the GitHub Actions secret now?", True)
 
-        secret_name = args.secret_name or (
+        existing = self.services.registry.repo(repo)
+        secret_scope = existing.secret_scope if existing else "repo"
+        saved = existing.to_patch() if existing else {}
+        if walkthrough and not skip_secret:
+            secret_scope, saved = self.select_setup_secret(repo, args.secret_name)
+
+        secret_name = args.secret_name or saved.get("secret_name") or (
             Prompts.text("GitHub Actions secret name", DEFAULT_SECRET_NAME)
-            if walkthrough and not skip_secret
-            else DEFAULT_SECRET_NAME
+            if walkthrough and not skip_secret else DEFAULT_SECRET_NAME
         )
 
         copier_interactive = args.interactive
         if not copier_interactive and walkthrough:
             copier_interactive = Prompts.confirm("Prompt for Copier template values?", False)
 
-        token_file = str(token_file_for_name(args.token_name)) if args.token_name else None
+        token_file = str(token_file_for_name(args.token_name)) if args.token_name else saved.get("token_file")
         if not token_file and walkthrough and not skip_secret:
             token_file = str(self.prompt_for_token_file("Select token", str(DEFAULT_TOKEN_FILE), allow_create=True))
 
@@ -1023,6 +1066,7 @@ class Commands:
             source=source,
             template_ref=template_ref,
             secret_name=secret_name,
+            secret_scope=secret_scope,
             token_file=token_file,
             skip_secret=skip_secret,
             copier_interactive=copier_interactive,
@@ -1047,7 +1091,19 @@ class Commands:
             token = self.services.tokens.resolve(options.token_file)
             if token.source_path is not None:
                 self.register_selected_token_file(Path(token.source_path))
-            self.set_repo_secret(options.repo, options.secret_name, token)
+            if options.secret_scope == "org":
+                org, repo_name = split_repo(options.repo)
+                registry = self.services.registry
+                saved = registry.data["org_secrets"].get(registry.org_secret_key(org, options.secret_name), {})
+                repos = sorted(set(saved.get("repos", [])) | {repo_name})
+                visibility = saved.get("visibility", "selected")
+                echo(f"Setting org secret '{options.secret_name}' on {org} for {len(repos)} repo(s)")
+                self.services.github.set_org_secret(org, options.secret_name, token.value, repos, visibility=visibility)
+                registry.register_org_secret(
+                    org, options.secret_name, token.source_path, repos, now_utc(), visibility=visibility,
+                )
+            else:
+                self.set_repo_secret(options.repo, options.secret_name, token)
         elif options.walkthrough:
             echo()
             echo("Step 2: Skip GitHub Actions secret")
@@ -1064,7 +1120,8 @@ class Commands:
                 source=options.source,
                 template_ref=options.template_ref,
                 secret_name=options.secret_name,
-                secret_scope="repo",
+                secret_scope=options.secret_scope,
+                secret_org=split_repo(options.repo)[0] if options.secret_scope == "org" else None,
                 path=options.cwd,
                 token_file=token.source_path if token else options.token_file,
                 added_at=existing.added_at if existing else timestamp,
