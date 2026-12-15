@@ -245,7 +245,7 @@ class InteractiveTokenSelectionTests(TokenTestCase):
             "setup", "--repo", "owner/repo", "--source", "template", "--template-ref", "main",
             "--secret-name", "CUSTOM_SECRET", "--interactive",
         ])
-        with patch.object(ci_bot.sys.stdin, "isatty", return_value=True), patch.object(ci_bot.Shell, "require"), patch.object(ci_bot, "DEFAULT_TOKEN_FILE", self.token_dir / "ci_bot.token"), patch("builtins.input", side_effect=["y", "2", "new", "new-value"]), patch.object(self.commands, "add_token", wraps=self.commands.add_token) as add:
+        with patch.object(ci_bot.sys.stdin, "isatty", return_value=True), patch.object(ci_bot.Shell, "require"), patch.object(ci_bot, "DEFAULT_TOKEN_FILE", self.token_dir / "ci_bot.token"), patch("builtins.input", side_effect=["y", "1", "2", "2", "new", "new-value"]), patch.object(self.commands, "add_token", wraps=self.commands.add_token) as add:
             args.func(args)
         add.assert_called_once_with("new")
         self.assertEqual(self.destination.read_text(), "new-value\n")
@@ -552,26 +552,119 @@ class RepositoryScopeTests(TokenTestCase):
                 self.assertNotIn("--org", options)
                 self.assertIn("--token-name", options)
 
-    def test_setup_and_repo_add_replace_stale_org_scope_with_repo_scope(self):
+    def test_repo_add_replaces_stale_org_scope_with_repo_scope(self):
         self.commands.services.github = Mock()
         self.commands.services.copier = Mock()
         original_org_secrets = copy.deepcopy(self.registry.data["org_secrets"])
-        for command in (["setup"], ["repo", "add"]):
-            with self.subTest(command=command):
-                self.registry.data["repos"]["owner/repo"].update(secret_scope="org", secret_org="owner")
-                self.commands.services.github.reset_mock()
-                args = self.parser.parse_args([*command, "--repo", "owner/repo", "--token-name", "old", "--secret-name", "CUSTOM_SECRET"])
-                with patch.object(ci_bot.sys.stdin, "isatty", return_value=False), patch.object(ci_bot.Shell, "require"):
-                    args.func(args)
-                saved = json.loads(self.registry.path.read_text())
-                self.assertEqual(saved["repos"]["owner/repo"]["secret_scope"], "repo")
-                self.assertNotIn("secret_org", saved["repos"]["owner/repo"])
-                self.assertEqual(saved["org_secrets"], original_org_secrets)
-                self.commands.services.github.set_org_secret.assert_not_called()
-                if command[0] == "setup":
-                    self.commands.services.github.set_secret.assert_called_once_with("owner/repo", "CUSTOM_SECRET", "test-token")
-                else:
-                    self.commands.services.github.set_secret.assert_not_called()
+        self.registry.data["repos"]["owner/repo"].update(secret_scope="org", secret_org="owner")
+        args = self.parser.parse_args([
+            "repo", "add", "--repo", "owner/repo", "--token-name", "old", "--secret-name", "CUSTOM_SECRET",
+        ])
+        with patch.object(ci_bot.sys.stdin, "isatty", return_value=False):
+            args.func(args)
+        saved = json.loads(self.registry.path.read_text())
+        self.assertEqual(saved["repos"]["owner/repo"]["secret_scope"], "repo")
+        self.assertNotIn("secret_org", saved["repos"]["owner/repo"])
+        self.assertEqual(saved["org_secrets"], original_org_secrets)
+        self.commands.services.github.set_org_secret.assert_not_called()
+        self.commands.services.github.set_secret.assert_not_called()
+
+
+class SetupSecretTests(TokenTestCase):
+    def setUp(self):
+        super().setUp()
+        self.commands.services.github = Mock()
+        self.commands.services.copier = Mock()
+        self.registry.data["org_secrets"]["owner/CUSTOM_SECRET"].update(
+            org="owner", secret_name="CUSTOM_SECRET", repos=["other"], visibility="selected",
+        )
+
+    def run_setup(self, answers=(), interactive=True, extra=()):
+        args = self.parser.parse_args([
+            "setup", "--repo", "owner/repo", "--source", "template",
+            "--template-ref", "main", "--interactive", *extra,
+        ])
+        with patch.object(ci_bot.sys.stdin, "isatty", return_value=interactive), patch.object(ci_bot.Shell, "require"), patch("builtins.input", side_effect=answers) as prompt:
+            args.func(args)
+        return prompt
+
+    def test_reuse_org_configuration_infers_owner_and_retains_repositories(self):
+        self.registry.data["org_secrets"]["unrelated/OTHER"] = {"token_file": str(self.destination)}
+        self.run_setup(["y", "2", "1"])
+        self.commands.services.github.set_org_secret.assert_called_once_with(
+            "owner", "CUSTOM_SECRET", "test-token", ["other", "repo"], visibility="selected",
+        )
+        self.commands.services.github.set_secret.assert_not_called()
+        saved = ci_bot.Registry(self.registry.path)
+        repo = saved.repo("owner/repo")
+        self.assertEqual((repo.secret_scope, repo.secret_org, repo.secret_name), ("org", "owner", "CUSTOM_SECRET"))
+        self.assertEqual(repo.token_file, str(self.source))
+        self.assertEqual(saved.data["org_secrets"]["owner/CUSTOM_SECRET"]["repos"], ["other", "repo"])
+
+    def test_create_org_configuration_with_saved_token(self):
+        self.run_setup(["y", "2", "2", "NEW_SECRET", "1"])
+        self.commands.services.github.set_org_secret.assert_called_once_with(
+            "owner", "NEW_SECRET", "test-token", ["repo"], visibility="selected",
+        )
+        self.assertEqual(self.registry.data["org_secrets"]["owner/CUSTOM_SECRET"]["repos"], ["other"])
+        self.assertEqual(self.registry.repo("owner/repo").secret_name, "NEW_SECRET")
+
+    def test_new_org_without_saved_configuration_can_add_token(self):
+        self.registry.data["org_secrets"] = {}
+        self.run_setup(["y", "2", "", "2", "new", "new-value"])
+        self.commands.services.github.set_org_secret.assert_called_once_with(
+            "owner", "CI_BOT_TOKEN", "new-value", ["repo"], visibility="selected",
+        )
+        self.assertEqual(self.destination.read_text(), "new-value\n")
+
+    def test_reuse_repository_configuration(self):
+        self.run_setup(["y", "1", "1"])
+        self.commands.services.github.set_secret.assert_called_once_with("owner/repo", "CUSTOM_SECRET", "test-token")
+        self.commands.services.github.set_org_secret.assert_not_called()
+
+    def test_create_repository_configuration_can_use_saved_token(self):
+        self.run_setup(["y", "1", "2", "NEW_SECRET", "1"])
+        self.commands.services.github.set_secret.assert_called_once_with("owner/repo", "NEW_SECRET", "test-token")
+
+    def test_noninteractive_setup_reuses_saved_org_association(self):
+        self.registry.data["repos"]["owner/repo"].update(secret_scope="org", secret_org="owner")
+        prompt = self.run_setup(interactive=False)
+        prompt.assert_not_called()
+        self.commands.services.github.set_org_secret.assert_called_once_with(
+            "owner", "CUSTOM_SECRET", "test-token", ["other", "repo"], visibility="selected",
+        )
+
+    def test_reuse_org_preserves_visibility(self):
+        self.registry.data["org_secrets"]["owner/CUSTOM_SECRET"]["visibility"] = "private"
+        self.run_setup(["y", "2", "1"])
+        self.commands.services.github.set_org_secret.assert_called_once_with(
+            "owner", "CUSTOM_SECRET", "test-token", ["other", "repo"], visibility="private",
+        )
+        self.assertEqual(self.registry.data["org_secrets"]["owner/CUSTOM_SECRET"]["visibility"], "private")
+
+    def test_explicit_secret_name_limits_org_choices(self):
+        self.registry.data["org_secrets"]["owner/ANOTHER_SECRET"] = {
+            "secret_name": "ANOTHER_SECRET", "token_file": str(self.destination),
+        }
+        self.run_setup(["y", "2", "1"], extra=["--secret-name", "CUSTOM_SECRET"])
+        self.commands.services.github.set_org_secret.assert_called_once_with(
+            "owner", "CUSTOM_SECRET", "test-token", ["other", "repo"], visibility="selected",
+        )
+
+    def test_failed_org_secret_update_keeps_registered_access_list(self):
+        before = copy.deepcopy(self.registry.data)
+        self.commands.services.github.set_org_secret.side_effect = ci_bot.CIBotError("permission denied")
+        with self.assertRaisesRegex(ci_bot.CIBotError, "permission denied"):
+            self.run_setup(["y", "2", "1"])
+        self.assertEqual(self.registry.data, before)
+        self.assertEqual(json.loads(self.registry.path.read_text()), self.original)
+
+    def test_skip_secret_preserves_org_association_without_scope_prompts(self):
+        self.registry.data["repos"]["owner/repo"].update(secret_scope="org", secret_org="owner")
+        self.run_setup(extra=["--skip-secret"])
+        self.commands.services.github.set_org_secret.assert_not_called()
+        self.commands.services.github.set_secret.assert_not_called()
+        self.assertEqual(self.registry.repo("owner/repo").secret_scope, "org")
 
 
 class RepoTokenTests(TokenTestCase):
